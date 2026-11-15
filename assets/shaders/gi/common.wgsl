@@ -46,6 +46,24 @@ fn interval_length(interval: f32, cascade: u32) -> f32 {
     return interval * f32(1u << (2u * cascade));
 }
 
+// The mips of the scene are averages, so a texel of one is zero only where the scene is empty.
+// A sample of the mip this many levels up is zero only if the four texels around it are.
+// Those cover at least 3.5 texels of the marched mip in every direction, after leaving room
+// for the filtering of the samples that are skipped.
+const EMPTY_MIP: u32 = 3u;
+// Steps known to be empty after a zero sample, including the one it is taken at
+const EMPTY_STEPS: u32 = 4u;
+// Steps taken before looking for empty space again after not finding it
+const EMPTY_RETRY: u32 = 2u;
+
+fn is_empty_around(scene: texture_2d_array<f32>, scene_sampler: sampler, uv: vec2<f32>, mip: u32) -> bool {
+    return textureSampleLevel(scene, scene_sampler, uv, DISPLAY_LAYER, f32(mip + EMPTY_MIP)).a == 0.0;
+}
+
+fn is_outside(uv: vec2<f32>) -> bool {
+    return any(uv < vec2(0.0)) || any(uv > vec2(1.0));
+}
+
 // Marches the scene between t0 and t1 (in texels).
 // The scene stores premultiplied emission (emission * density) in rgb.
 // Density per meter is in the alpha of the display layer.
@@ -67,14 +85,32 @@ fn march(
     // What lies behind the interval is seen through the air before it as well.
     // The march ends once what remains can't add a visible amount of light.
     let cutoff = 0.002 * exp(params.air_density * t0 * params.texel_size);
+    var retry = 0u;
     for (var i = 0u; i < steps; i++) {
+        let uv = (origin + direction * (t0 + (f32(i) + 0.5) * step_length)) / resolution;
+        if retry > 0u {
+            retry--;
+        } else {
+            // Empty steps only pass through air. Steps leaving the scene are taken one by one.
+            let last = min(i + EMPTY_STEPS, steps) - 1u;
+            let last_uv = (origin + direction * (t0 + (f32(last) + 0.5) * step_length)) / resolution;
+            if !is_outside(uv) && !is_outside(last_uv) && is_empty_around(scene, scene_sampler, uv, mip) {
+                result.transmittance *= pow(air_transmittance, f32(last - i + 1u));
+                if result.transmittance < cutoff {
+                    result.transmittance = 0.0;
+                    break;
+                }
+                i = last;
+                continue;
+            }
+            retry = EMPTY_RETRY;
+        }
         result.transmittance *= air_transmittance;
         if result.transmittance < cutoff {
             result.transmittance = 0.0;
             break;
         }
-        let uv = (origin + direction * (t0 + (f32(i) + 0.5) * step_length)) / resolution;
-        if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
+        if is_outside(uv) {
             break;
         }
         let display = textureSampleLevel(scene, scene_sampler, uv, DISPLAY_LAYER, f32(mip));
@@ -108,8 +144,17 @@ fn first_occluder(
     let steps = u32(ceil(distance / f32(1u << mip)));
     let step_length = distance / f32(steps);
     var depth = 0.0;
+    var retry = 0u;
     for (var i = 0u; i < steps; i++) {
         let uv = (origin + direction * (f32(i) + 0.5) * step_length) / f32(params.resolution);
+        if retry > 0u {
+            retry--;
+        } else if is_empty_around(scene, scene_sampler, uv, mip) {
+            i += EMPTY_STEPS - 1u;
+            continue;
+        } else {
+            retry = EMPTY_RETRY;
+        }
         let display = textureSampleLevel(scene, scene_sampler, uv, DISPLAY_LAYER, f32(mip));
         depth += display.a * step_length * params.texel_size;
         if depth > 3.0 {

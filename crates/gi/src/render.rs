@@ -28,7 +28,9 @@ const ALBEDO_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const VISIBILITY_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 /// Cascades from this one on march a mip of the scene, must match `common.wgsl`
 const FIRST_MIP_CASCADE: u32 = 2;
-const SCENE_MIPS: u32 = CASCADE_COUNT - FIRST_MIP_CASCADE;
+/// Mips above the marched one that are used to find empty space, must match `common.wgsl`
+const EMPTY_MIP: u32 = 3;
+const SCENE_MIPS: u32 = CASCADE_COUNT - FIRST_MIP_CASCADE + EMPTY_MIP;
 /// The scene and the cascades have a layer for the displayed light and one for analytic lights
 const LAYERS: u32 = 2;
 const FACES: u32 = 6;

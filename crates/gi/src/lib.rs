@@ -81,6 +81,9 @@ pub struct FlatlandGiSettings {
     /// Light absorbed per meter everywhere, standing in for the floor and ceiling.
     /// Makes light fall off close to the inverse square law over a few meters.
     pub air_absorption: f32,
+    /// How often the light is solved per second at most, zero solves it every frame.
+    /// It is always solved when the window moves.
+    pub max_update_rate: f32,
     pub debug: GiDebugMode,
 }
 
@@ -93,6 +96,7 @@ impl Default for FlatlandGiSettings {
             light_radius: 0.2,
             light_reference_distance: 2.0,
             air_absorption: 0.35,
+            max_update_rate: 30.0,
             debug: GiDebugMode::None,
         }
     }

@@ -1,4 +1,4 @@
-use std::f32::consts::PI;
+use std::{f32::consts::PI, time::Instant};
 
 use bevy::{
     core_pipeline::schedule::camera_driver,
@@ -75,6 +75,9 @@ struct GiBuffers {
     /// One per cascade
     params: Vec<UniformBuffer<GiParams>>,
     previous_window_min: Vec2,
+    last_solve: Option<Instant>,
+    /// Whether the light is solved this frame
+    solve: bool,
 }
 
 #[derive(Resource)]
@@ -301,6 +304,8 @@ fn init_textures(mut commands: Commands, render_device: Res<RenderDevice>) {
             .map(|_| UniformBuffer::default())
             .collect(),
         previous_window_min: Vec2::ZERO,
+        last_solve: None,
+        solve: false,
     });
 }
 
@@ -476,6 +481,18 @@ fn prepare_buffers(
     render_queue: Res<RenderQueue>,
 ) {
     let buffers = buffers.into_inner();
+    // The volume moves with the window right away, its contents have to follow.
+    // The tolerance keeps the rate steady when it is a multiple of the frame time.
+    let now = Instant::now();
+    let due = buffers.last_solve.is_none_or(|last| {
+        settings.max_update_rate <= 0.0
+            || (now - last).as_secs_f32() * settings.max_update_rate >= 0.9
+    });
+    buffers.solve = due || window.min != buffers.previous_window_min;
+    if !buffers.solve {
+        return;
+    }
+    buffers.last_solve = Some(now);
     buffers.shape_count = shapes.0.len() as u32;
     // The buffer can't be empty
     if shapes.0.is_empty() {
@@ -620,7 +637,7 @@ fn solve(
     let Some(bind_groups) = bind_groups else {
         return;
     };
-    if !settings.enabled {
+    if !settings.enabled || !buffers.solve {
         return;
     }
     let (

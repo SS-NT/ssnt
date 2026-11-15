@@ -8,6 +8,13 @@ const DISPLAY_LAYER: u32 = 0u;
 const LIGHTS_LAYER: u32 = 1u;
 const FACE_COUNT: u32 = 6u;
 
+// Cascades below this one march the full resolution scene
+const FIRST_MIP_CASCADE: u32 = 2u;
+
+fn cascade_mip(cascade: u32) -> u32 {
+    return max(cascade, FIRST_MIP_CASCADE) - FIRST_MIP_CASCADE;
+}
+
 struct GiParams {
     window_min: vec2<f32>,
     // Offset from a texel to the same place in the previous frame
@@ -119,16 +126,35 @@ struct NearbyProbes {
     weights: array<f32, 4>,
 }
 
-// Finds the probes of a cascade to interpolate between at a position.
-// Probes behind an occluder are left out, they would let light through walls.
-fn nearby_probes(
+// Whether each of the probes of a cascade around a position can be seen from it.
+// This only depends on the position, so it is found once for all directions.
+fn probe_visibility(
     scene: texture_2d_array<f32>,
     scene_sampler: sampler,
     params: GiParams,
     cascade: u32,
     position: vec2<f32>,
     mip: u32,
-) -> NearbyProbes {
+) -> vec4<f32> {
+    let spacing = f32(1u << cascade);
+    let count = i32(params.resolution >> cascade);
+    let first = vec2<i32>(floor(position / spacing - 0.5));
+
+    var result = vec4(1.0);
+    for (var i = 0; i < 4; i++) {
+        let coordinates = clamp(first + vec2(i % 2, i / 2), vec2(0), vec2(count - 1));
+        let delta = (vec2<f32>(coordinates) + 0.5) * spacing - position;
+        let distance = length(delta);
+        if distance > 0.5 && first_occluder(scene, scene_sampler, params, position, delta / distance, distance, mip).transmittance == 0.0 {
+            result[i] = 0.0;
+        }
+    }
+    return result;
+}
+
+// Finds the probes of a cascade to interpolate between at a position.
+// Probes behind an occluder are left out, they would let light through walls.
+fn nearby_probes(params: GiParams, cascade: u32, position: vec2<f32>, visibility: vec4<f32>) -> NearbyProbes {
     let spacing = f32(1u << cascade);
     let count = i32(params.resolution >> cascade);
     let grid_position = position / spacing - 0.5;
@@ -138,18 +164,9 @@ fn nearby_probes(
     var result: NearbyProbes;
     for (var i = 0; i < 4; i++) {
         let offset = vec2(i % 2, i / 2);
-        let coordinates = clamp(first + offset, vec2(0), vec2(count - 1));
         let axis_weights = mix(1.0 - fraction, fraction, vec2<f32>(offset));
-        var weight = axis_weights.x * axis_weights.y;
-        if weight > 0.0 {
-            let delta = (vec2<f32>(coordinates) + 0.5) * spacing - position;
-            let distance = length(delta);
-            if distance > 0.5 && first_occluder(scene, scene_sampler, params, position, delta / distance, distance, mip).transmittance == 0.0 {
-                weight = 0.0;
-            }
-        }
-        result.coordinates[i] = coordinates;
-        result.weights[i] = weight;
+        result.coordinates[i] = clamp(first + offset, vec2(0), vec2(count - 1));
+        result.weights[i] = axis_weights.x * axis_weights.y * visibility[i];
     }
     return result;
 }

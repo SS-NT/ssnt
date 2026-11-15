@@ -25,7 +25,8 @@ use crate::{
 
 const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 const ALBEDO_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
-/// Cascades from this one on march a mip of the scene, must match `cascade.wgsl`
+const VISIBILITY_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+/// Cascades from this one on march a mip of the scene, must match `common.wgsl`
 const FIRST_MIP_CASCADE: u32 = 2;
 const SCENE_MIPS: u32 = CASCADE_COUNT - FIRST_MIP_CASCADE;
 /// The scene and the cascades have a layer for the displayed light and one for analytic lights
@@ -90,6 +91,9 @@ struct GiTextures {
     scene_display: TextureView,
     scene_lights: TextureView,
     cascades: [TextureView; 2],
+    /// Which probes of the cascade above each probe can see, with a mip per cascade
+    visibility: TextureView,
+    visibility_mips: Vec<TextureView>,
     faces: TextureView,
     sampler: Sampler,
 }
@@ -99,12 +103,14 @@ struct GiPipelines {
     scene_layout: BindGroupLayoutDescriptor,
     compose_layout: BindGroupLayoutDescriptor,
     mip_layout: BindGroupLayoutDescriptor,
+    visibility_layout: BindGroupLayoutDescriptor,
     cascade_layout: BindGroupLayoutDescriptor,
     pack_layout: BindGroupLayoutDescriptor,
     debug_layout: BindGroupLayoutDescriptor,
     scene: CachedRenderPipelineId,
     compose: CachedComputePipelineId,
     mip: CachedComputePipelineId,
+    visibility: CachedComputePipelineId,
     cascade: CachedComputePipelineId,
     resolve: CachedComputePipelineId,
     pack: CachedComputePipelineId,
@@ -117,6 +123,8 @@ struct GiBindGroups {
     scene: BindGroup,
     compose: BindGroup,
     mips: Vec<BindGroup>,
+    /// Indexed by cascade
+    visibility: Vec<BindGroup>,
     /// Indexed by cascade, the first one resolves cascade 0
     cascades: Vec<BindGroup>,
     pack: BindGroup,
@@ -269,6 +277,14 @@ fn init_textures(mut commands: Commands, render_device: Res<RenderDevice>) {
         let cascade = texture(label, FORMAT, RESOLUTION * 2, LAYERS, 1, compute_usage);
         array_view(&cascade, None)
     });
+    let visibility = texture(
+        "gi_visibility",
+        VISIBILITY_FORMAT,
+        RESOLUTION,
+        1,
+        CASCADE_COUNT - 1,
+        compute_usage,
+    );
     let faces = texture(
         "gi_faces",
         FORMAT,
@@ -290,6 +306,16 @@ fn init_textures(mut commands: Commands, render_device: Res<RenderDevice>) {
         scene_lights: scene_layer(1),
         scene: array_view(&scene, None),
         cascades,
+        visibility_mips: (0..CASCADE_COUNT - 1)
+            .map(|mip| {
+                visibility.create_view(&TextureViewDescriptor {
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    ..default()
+                })
+            })
+            .collect(),
+        visibility: visibility.create_view(&default()),
         faces: array_view(&faces, None),
         sampler: render_device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
@@ -348,6 +374,18 @@ fn init_pipelines(
             (float_array(), texture_storage_2d_array(FORMAT, write)),
         ),
     );
+    let visibility_layout = BindGroupLayoutDescriptor::new(
+        "gi_visibility_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                float_array(),
+                sampler(SamplerBindingType::Filtering),
+                texture_storage_2d(VISIBILITY_FORMAT, write),
+                uniform_buffer::<GiParams>(false),
+            ),
+        ),
+    );
     // Shared by tracing the upper cascades and resolving cascade 0
     let cascade_layout = BindGroupLayoutDescriptor::new(
         "gi_cascade_layout",
@@ -359,6 +397,7 @@ fn init_pipelines(
                 float_array(),
                 texture_storage_2d_array(FORMAT, write),
                 uniform_buffer::<GiParams>(false),
+                float(),
             ),
         ),
     );
@@ -438,6 +477,12 @@ fn init_pipelines(
             "shaders/gi/mip.wgsl",
             "downsample",
         ),
+        visibility: compute(
+            "gi_visibility_pipeline",
+            &visibility_layout,
+            "shaders/gi/visibility.wgsl",
+            "visibility",
+        ),
         cascade: compute(
             "gi_cascade_pipeline",
             &cascade_layout,
@@ -465,6 +510,7 @@ fn init_pipelines(
         scene_layout,
         compose_layout,
         mip_layout,
+        visibility_layout,
         cascade_layout,
         pack_layout,
         debug_layout,
@@ -573,6 +619,18 @@ fn prepare_bind_groups(
             )
         })
         .collect();
+    let visibility = textures
+        .visibility_mips
+        .iter()
+        .zip(&buffers.params)
+        .map(|(view, params)| {
+            render_device.create_bind_group(
+                "gi_visibility_bind_group",
+                &layout(&pipelines.visibility_layout),
+                &BindGroupEntries::sequential((&textures.scene, &textures.sampler, view, params)),
+            )
+        })
+        .collect();
     // Cascades alternate between the two textures, each one reading the cascade above it
     let cascades = (0..CASCADE_COUNT as usize)
         .map(|cascade| {
@@ -590,6 +648,7 @@ fn prepare_bind_groups(
                     &textures.cascades[(cascade + 1) % 2],
                     output,
                     &buffers.params[cascade],
+                    &textures.visibility,
                 )),
             )
         })
@@ -619,6 +678,7 @@ fn prepare_bind_groups(
         scene,
         compose,
         mips,
+        visibility,
         cascades,
         pack,
         debug,
@@ -644,6 +704,7 @@ fn solve(
         Some(scene),
         Some(compose),
         Some(mip),
+        Some(visibility),
         Some(cascade),
         Some(resolve),
         Some(pack),
@@ -652,6 +713,7 @@ fn solve(
         pipeline_cache.get_render_pipeline(pipelines.scene),
         pipeline_cache.get_compute_pipeline(pipelines.compose),
         pipeline_cache.get_compute_pipeline(pipelines.mip),
+        pipeline_cache.get_compute_pipeline(pipelines.visibility),
         pipeline_cache.get_compute_pipeline(pipelines.cascade),
         pipeline_cache.get_compute_pipeline(pipelines.resolve),
         pipeline_cache.get_compute_pipeline(pipelines.pack),
@@ -707,6 +769,13 @@ fn solve(
         let size = groups(RESOLUTION >> (index + 1));
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(size, size, LAYERS);
+    }
+
+    pass.set_pipeline(visibility);
+    for (index, bind_group) in bind_groups.visibility.iter().enumerate() {
+        let size = groups(RESOLUTION >> index);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups(size, size, 1);
     }
 
     pass.set_pipeline(cascade);

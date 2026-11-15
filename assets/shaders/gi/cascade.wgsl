@@ -1,13 +1,11 @@
-#import gi::common::{GiParams, TAU, DISPLAY_LAYER, LIGHTS_LAYER, march, first_occluder, nearby_probes, sample_cascade, interval_start, interval_length}
+#import gi::common::{GiParams, TAU, DISPLAY_LAYER, LIGHTS_LAYER, cascade_mip, march, first_occluder, nearby_probes, sample_cascade, interval_start, interval_length}
 
 @group(0) @binding(0) var scene: texture_2d_array<f32>;
 @group(0) @binding(1) var linear_sampler: sampler;
 @group(0) @binding(2) var upper_cascade: texture_2d_array<f32>;
 @group(0) @binding(3) var output: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(4) var<uniform> params: GiParams;
-
-// Cascades below this one march the full resolution scene
-const FIRST_MIP_CASCADE: u32 = 2u;
+@group(0) @binding(5) var visibility: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -40,7 +38,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let start = interval_start(params.interval, cascade);
     let end = start + interval_length(params.interval, cascade);
-    let mip = max(cascade, FIRST_MIP_CASCADE) - FIRST_MIP_CASCADE;
+    let mip = cascade_mip(cascade);
     // Probes lower in the hierarchy borrow this ray from a slightly different position.
     // If something lies before the interval, they get that instead of what is behind it.
     var result = first_occluder(scene, linear_sampler, params, origin, direction, start, mip);
@@ -48,7 +46,8 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
         result = march(scene, linear_sampler, params, origin, direction, start, end, mip);
 
         if result.transmittance > 0.0 && cascade + 1u < params.cascade_count {
-            let probes = nearby_probes(scene, linear_sampler, params, cascade + 1u, origin, mip);
+            let visible = textureLoad(visibility, probe, cascade);
+            let probes = nearby_probes(params, cascade + 1u, origin, visible);
             var display = vec3(0.0);
             var lights = vec3(0.0);
             for (var child = 0u; child < 4u; child++) {

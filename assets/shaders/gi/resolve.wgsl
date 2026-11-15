@@ -5,6 +5,7 @@
 @group(0) @binding(2) var cascade_1: texture_2d_array<f32>;
 @group(0) @binding(3) var faces: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(4) var<uniform> params: GiParams;
+@group(0) @binding(5) var visibility: texture_2d<f32>;
 
 const DIRECTIONS: u32 = 16u;
 // Sum of the positive cosines of all directions
@@ -19,7 +20,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let origin = vec2<f32>(id.xy) + 0.5;
 
-    let probes = nearby_probes(scene, linear_sampler, params, 1u, origin, 0u);
+    let probes = nearby_probes(params, 1u, origin, textureLoad(visibility, id.xy, 0));
 
     var positive_x: array<vec3<f32>, 2>;
     var negative_x: array<vec3<f32>, 2>;

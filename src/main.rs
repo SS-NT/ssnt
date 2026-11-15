@@ -14,6 +14,8 @@ mod doors;
 mod interaction;
 mod items;
 mod job;
+#[cfg(feature = "client")]
+mod lighting;
 mod movement;
 mod round;
 mod scene;
@@ -108,6 +110,7 @@ fn main() {
                     "bevy_pbr::mesh_material::MeshMaterial3d<bevy_pbr::pbr_material::StandardMaterial>".to_owned(),
                     "maps::adjacency::TilemapAdjacency".to_owned(),
                     "maps::adjacency::AdjacencyMesh".to_owned(),
+                    "gi::LightOccluder2d".to_owned(),
                 ]
                 .into_iter()
                 .collect(),
@@ -149,6 +152,7 @@ fn main() {
                 camera::CameraPlugin,
                 EguiPlugin::default(),
                 debug::DebugPlugin,
+                lighting::LightingPlugin,
             ))
             .insert_resource(ClearColor(Color::srgb(
                 44.0 / 255.0,
@@ -292,6 +296,7 @@ fn setup_client(
         Transform::from_xyz(-2.0, 2.5, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
         TopDownCamera::new(temporary_camera_target),
         camera::MainCamera,
+        gi::FlatlandGiCamera,
         KeepOnServerChange,
     ));
 

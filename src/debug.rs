@@ -1,9 +1,10 @@
 use bevy::gizmos::config::GizmoConfigStore;
 use bevy::prelude::*;
-use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
+use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass, EguiTextureHandle};
 use bevy_inspector_egui::quick::WorldInspectorPlugin;
 use bevy_rapier3d::prelude::RigidBody;
 use bevy_rapier3d::render::DebugRenderContext;
+use gi::{FlatlandGiImages, FlatlandGiSettings, GiDebugMode};
 use networking::identity::NetworkIdentity;
 use networking::transform::NetworkedTransform;
 use physics::VisualError;
@@ -12,12 +13,25 @@ use crate::GameState;
 
 pub(crate) struct DebugPlugin;
 
-#[derive(Resource, Default)]
+#[derive(Resource)]
 struct DebugState {
     inspector_enabled: bool,
+    analytic_lights: bool,
     visual_error_gizmos: bool,
     physics_mode_gizmos: bool,
     snapshot_age_gizmos: bool,
+}
+
+impl Default for DebugState {
+    fn default() -> Self {
+        Self {
+            inspector_enabled: false,
+            analytic_lights: true,
+            visual_error_gizmos: false,
+            physics_mode_gizmos: false,
+            snapshot_age_gizmos: false,
+        }
+    }
 }
 
 /// How old (seconds) the last snapshot must be for the age gizmo to reach full darkness.
@@ -56,8 +70,21 @@ fn debug_menu(
     mut state: ResMut<DebugState>,
     mut server_inspector: ResMut<crate::admin::inspector::ServerInspectorEnabled>,
     mut items: Query<(Entity, Option<&mut VisualError>), (With<NetworkIdentity>, With<RigidBody>)>,
+    mut gi_settings: ResMut<FlatlandGiSettings>,
+    gi_images: Res<FlatlandGiImages>,
+    mut gi_texture: Local<Option<egui::TextureId>>,
+    mut lights: Query<&mut Visibility, With<PointLight>>,
     mut commands: Commands,
 ) {
+    let gi_texture = *gi_texture.get_or_insert_with(|| {
+        contexts.add_image(EguiTextureHandle::Strong(gi_images.debug.clone()))
+    });
+    if gi_settings.debug != GiDebugMode::None {
+        egui::Window::new("Flatland GI").show(contexts.ctx_mut().unwrap(), |ui| {
+            ui.image(egui::load::SizedTexture::new(gi_texture, [512.0, 512.0]));
+        });
+    }
+
     egui::Window::new("Debug Menu").show(contexts.ctx_mut().unwrap(), |ui| {
         ui.checkbox(&mut state.inspector_enabled, "World inspector");
         ui.checkbox(&mut server_inspector.0, "Server inspector");
@@ -65,6 +92,34 @@ fn debug_menu(
         ui.checkbox(&mut state.visual_error_gizmos, "Visual error gizmos");
         ui.checkbox(&mut state.physics_mode_gizmos, "Physics mode gizmos");
         ui.checkbox(&mut state.snapshot_age_gizmos, "Snapshot age gizmos");
+        ui.separator();
+        ui.checkbox(&mut gi_settings.enabled, "Flatland GI");
+        ui.add(egui::Slider::new(&mut gi_settings.intensity, 0.0..=4.0).text("GI intensity"));
+        if ui
+            .checkbox(&mut state.analytic_lights, "Analytic lights")
+            .changed()
+        {
+            let visibility = if state.analytic_lights {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            lights.iter_mut().for_each(|mut v| *v = visibility);
+        }
+        ui.checkbox(&mut gi_settings.include_lights, "Direct light in GI");
+        egui::ComboBox::from_label("GI debug view")
+            .selected_text(match gi_settings.debug {
+                GiDebugMode::None => "None",
+                GiDebugMode::Scene => "Scene",
+                GiDebugMode::Indirect => "Indirect",
+                GiDebugMode::Total => "Total",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut gi_settings.debug, GiDebugMode::None, "None");
+                ui.selectable_value(&mut gi_settings.debug, GiDebugMode::Scene, "Scene");
+                ui.selectable_value(&mut gi_settings.debug, GiDebugMode::Indirect, "Indirect");
+                ui.selectable_value(&mut gi_settings.debug, GiDebugMode::Total, "Total");
+            });
     });
 }
 

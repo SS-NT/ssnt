@@ -21,6 +21,10 @@ bevy_ecs::hierarchy::Children [
     bevy_transform::components::transform::Transform {
         translation: glam::Vec3 { x: 0.0, y: 0.65, z: 0.0 },
     }
+    gi::LightOccluder2d {
+        half_extents: glam::Vec2 { x: 0.18, y: 0.18 },
+        transmittance: 0.3,
+    }
     physics::Collider {
         kind: physics::ColliderType::Capsule { hy: 0.5, r: 0.18 },
         group: physics::ColliderGroup::CharacterColliders,

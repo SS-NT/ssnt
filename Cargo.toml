@@ -21,6 +21,7 @@ profile = ["bevy/trace_chrome"]
 byond = { path = "crates/byond" }
 maps = { path = "crates/maps" }
 networking = { path = "crates/networking" }
+gi = { path = "crates/gi" }
 physics = { path = "crates/physics" }
 utils = { path = "crates/utils" }
 bevy = { workspace = true }

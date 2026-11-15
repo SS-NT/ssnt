@@ -3189,6 +3189,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gi"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+]
+
+[[package]]
 name = "gilrs"
 version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6343,6 +6350,7 @@ dependencies = [
  "cfg-if",
  "clap",
  "futures-lite 1.13.0",
+ "gi",
  "glam 0.32.1",
  "log",
  "maps",

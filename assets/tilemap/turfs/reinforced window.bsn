@@ -97,6 +97,9 @@ bevy_ecs::hierarchy::Children [
     bevy_transform::components::transform::Transform {
         translation: glam::Vec3 { x: 0.0, y: 1.0, z: 0.0 },
     }
+    gi::LightOccluder2d {
+        transmittance: 0.5,
+    }
     physics::Collider {
         kind: physics::ColliderType::Cuboid { hx: 0.5, hy: 1.0, hz: 0.5 },
         group: physics::ColliderGroup::Structures,

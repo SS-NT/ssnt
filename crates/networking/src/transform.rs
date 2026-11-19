@@ -437,6 +437,15 @@ fn update_transform(
     {
         let networked: &mut NetworkTransform = &mut networked;
 
+        // Drop per-client state for connections that stopped observing. Their client despawned the
+        // entity, so when they observe again they're treated as new and get a full update instead of
+        // a delta from a snapshot they no longer have. Must run every frame: removal only lasts one.
+        if let Some(visibility) = visibilities.visibility.get(identity) {
+            for connection in visibility.removed_observers() {
+                networked.client_data.remove(connection);
+            }
+        }
+
         // Respect update rate
         if networked.last_update + 1.0 / networked.update_rate > seconds {
             continue;
@@ -490,13 +499,6 @@ fn update_transform(
         let Some(visibility) = visibilities.visibility.get(identity) else {
             continue;
         };
-
-        // Drop per-client state for connections that stopped observing. Their client despawned the
-        // entity, so when they observe again they're treated as new and get a full update instead of
-        // a delta from a snapshot they no longer have.
-        for connection in visibility.removed_observers() {
-            networked.client_data.remove(connection);
-        }
 
         // TODO: We could group clients by their acked sequence
         for connection in visibility.observers() {
@@ -776,11 +778,10 @@ pub struct ClientMovement;
 #[networked(server = "ClientMovement")]
 pub struct ClientMovementClient;
 
-/// Receives transform messages and sends acknowledgments
+/// Receives transform messages
 fn handle_transform_messages(
     mut client: ResMut<RenetClient>,
     mut buffer: ResMut<BufferedTransformUpdates>,
-    mut acknowledgments: Local<Vec<Acknowledgment>>,
 ) {
     while let Some(message) = client.receive_message(Channel::Transforms.id()) {
         let message: TransformMessage = match deserialize(&message) {
@@ -791,27 +792,16 @@ fn handle_transform_messages(
             }
         };
         match message {
-            TransformMessage::Update(update) => {
-                acknowledgments.push(Acknowledgment {
-                    identity: update.identity,
-                    sequence_number: update.data.sequence_number,
-                });
-                buffer.add(update);
-            }
+            TransformMessage::Update(update) => buffer.add(update),
             _ => panic!("Unsupported transform message"),
         }
     }
-
-    for ack in acknowledgments.drain(..) {
-        client.send_message(
-            Channel::Transforms.id(),
-            serialize_once(&TransformMessage::Ack(ack)),
-        );
-    }
 }
 
-/// Apply the buffered transform messages to the relevant entities
+/// Apply the buffered transform messages to the relevant entities and acknowledge applied ones.
+/// Acking only applied updates guarantees the server never deltas from a snapshot we don't have.
 fn apply_buffered_updates(
+    mut client: ResMut<RenetClient>,
     mut buffer: ResMut<BufferedTransformUpdates>,
     mut query: Query<Option<&mut NetworkedTransform>, With<NetworkIdentity>>,
     identities: Res<NetworkIdentities>,
@@ -870,6 +860,14 @@ fn apply_buffered_updates(
                 .entity(entity)
                 .insert((Transform::default(), Visibility::default(), networked));
         }
+
+        client.send_message(
+            Channel::Transforms.id(),
+            serialize_once(&TransformMessage::Ack(Acknowledgment {
+                identity: update.identity,
+                sequence_number: update.data.sequence_number,
+            })),
+        );
 
         false
     });

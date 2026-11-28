@@ -1,6 +1,12 @@
 use bevy::{
+    ecs::{
+        lifecycle::HookContext,
+        system::{Command, SystemState},
+        world::DeferredWorld,
+    },
     platform::collections::{HashMap, HashSet},
     prelude::*,
+    transform::helper::TransformHelper,
 };
 use networking::{
     identity::{NetworkIdentities, NetworkIdentity},
@@ -9,7 +15,7 @@ use networking::{
     visibility::{NetworkVisibilities, VisibilitySystem},
     ConnectionId, NetworkSet, Players,
 };
-use physics::PhysicsEntityCommands;
+use physics::SetPhysicsCommand;
 use utils::task::{Task, Tasks};
 
 use super::{Item, StoredItem};
@@ -29,14 +35,13 @@ impl Plugin for ContainerPlugin {
             .register_type::<DisplayContainer>();
         if is_server(app) {
             app.init_resource::<Tasks<MoveItem>>()
-                .init_resource::<ContainerItems>()
                 .add_systems(
                     PreUpdate,
                     item_in_container_visibility
                         .in_set(NetworkSet::ServerVisibility)
                         .after(VisibilitySystem::GridVisibility),
                 )
-                .add_systems(Update, (cleanup_deleted_entities, do_item_move).chain());
+                .add_systems(Update, do_item_move);
         }
 
         app.add_plugins(ui::ContainerUiPlugin);
@@ -45,8 +50,10 @@ impl Plugin for ContainerPlugin {
 
 #[derive(Component, Reflect)]
 #[reflect(Component, Default)]
+#[component(on_remove = remove_container)]
 pub struct Container {
     size: UVec2,
+    // Occupancy index for StoredItem, maintained by the transfer system.
     items: HashMap<UVec2, Entity>,
     /// What entity any items should be nested under. Defaults to the container entity if `None`.
     pub attach_to: Option<Entity>,
@@ -68,58 +75,52 @@ impl Default for Container {
 }
 
 impl Container {
-    pub fn insert_item_unchecked(&mut self, entity: Entity, position: UVec2) {
-        self.items.insert(position, entity);
-    }
-
-    pub fn remove_item(&mut self, entity: Entity) {
-        let entry = self.items.iter().find(|(_, v)| v == &&entity);
-        if let Some((&k, _)) = entry {
-            self.items.remove(&k);
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
-    fn can_fit(&self, items_query: &Query<&Item>, item: &Item, position: UVec2) -> bool {
-        if position.x + item.size.x > self.size.x || position.y + item.size.y > self.size.y {
+    fn can_fit(&self, world: &World, item: Entity, size: UVec2, position: UVec2) -> bool {
+        if size.x == 0
+            || size.y == 0
+            || size.x > self.size.x
+            || size.y > self.size.y
+            || position.x > self.size.x - size.x
+            || position.y > self.size.y - size.y
+        {
             return false;
         }
 
-        for (&other_position, &entity) in self.items.iter() {
-            let other_item = items_query.get(entity).unwrap();
-
-            let x_overlap = (other_position.x..(other_position.x + other_item.size.x))
-                .contains(&position.x)
-                || (position.x..(position.x + item.size.x)).contains(&other_position.x);
-            let y_overlap = (other_position.y..(other_position.y + other_item.size.y))
-                .contains(&position.y)
-                || (position.y..(position.y + item.size.y)).contains(&other_position.y);
+        for (&other_position, &entity) in &self.items {
+            // Moving within the same container must not collide with the item's old slot.
+            if entity == item {
+                continue;
+            }
+            let Some(other) = world.get::<Item>(entity) else {
+                return false;
+            };
+            let x_overlap = position.x < other_position.x.saturating_add(other.size.x)
+                && other_position.x < position.x + size.x;
+            let y_overlap = position.y < other_position.y.saturating_add(other.size.y)
+                && other_position.y < position.y + size.y;
             if x_overlap && y_overlap {
                 return false;
             }
         }
-
         true
     }
 
-    fn find_space(&self, items_query: &Query<&Item>, item: &Item) -> Option<UVec2> {
-        let mut current = UVec2::ZERO;
-        while current.x < self.size.x && current.y < self.size.y {
-            // TODO: This is very inefficient <3
-            if self.can_fit(items_query, item, current) {
-                return Some(current);
-            }
-
-            current += UVec2::X;
-            if current.x >= self.size.x {
-                current.x = 0;
-                current.y += 1;
+    fn find_space(&self, world: &World, item: Entity, size: UVec2) -> Option<UVec2> {
+        if size.x == 0 || size.y == 0 || size.x > self.size.x || size.y > self.size.y {
+            return None;
+        }
+        for y in 0..=self.size.y - size.y {
+            for x in 0..=self.size.x - size.x {
+                let position = UVec2::new(x, y);
+                if self.can_fit(world, item, size, position) {
+                    return Some(position);
+                }
             }
         }
-
         None
     }
 
@@ -132,13 +133,6 @@ impl Container {
 #[derive(Component, Default, Reflect)]
 #[reflect(Component, Default)]
 pub struct DisplayContainer;
-
-/// Resource to keep track of which containers have which item
-#[derive(Resource, Default)]
-struct ContainerItems {
-    items_to_container: HashMap<Entity, Entity>,
-    containers_to_items: HashMap<Entity, HashSet<Entity>>,
-}
 
 /// An event requesting to move an item from or into a container.
 #[derive(Debug)]
@@ -162,138 +156,210 @@ impl MoveItemResult {
     }
 }
 
-fn do_item_move(
-    mut tasks: ResMut<Tasks<MoveItem>>,
-    mut containers: Query<&mut Container>,
-    mut items: Query<(Entity, &Item, Option<&mut StoredItem>)>,
-    mut container_items: ResMut<ContainerItems>,
-    global_transforms: Query<&GlobalTransform>,
-    only_items: Query<&Item>,
-    mut commands: Commands,
-) {
-    tasks.process(|data| {
-        let Ok((item_entity, item, mut stored)) = items.get_mut(data.item) else {
-            warn!(task = ?data, "Failed to move item because it does not have an item component");
-            return MoveItemResult { success: false };
-        };
-
-        if data.container == Some(data.item) {
-            error!(task = ?data, "Tried to store a container inside itself");
-            return MoveItemResult { success: false };
-        }
-
-        // Remove from old container if it exists
-        if let Some(stored) = stored.as_mut() {
-            let mut container = containers.get_mut(*stored.container).unwrap();
-
-            // Remove from container
-            container.remove_item(item_entity);
-            if let Some(items) = container_items
-                .containers_to_items
-                .get_mut(&*stored.container)
-            {
-                items.remove(&item_entity);
+// Each task commits before the next task reads the world. In particular, inserting or
+// removing StoredItem and changing the parent cannot be deferred until the end of the batch.
+fn do_item_move(world: &mut World, transforms: &mut SystemState<TransformHelper>) {
+    world.resource_scope(|world, mut tasks: Mut<Tasks<MoveItem>>| {
+        tasks.process(|data| {
+            let success = move_item(world, transforms, &data);
+            if !success {
+                warn!(task = ?data, "Could not move item");
             }
-        }
-
-        let Some(container_entity) = data.container else {
-            // If we're putting it back into the world
-            if stored.is_some() {
-                let mut entity_commands = commands.entity(item_entity);
-                entity_commands
-                    .remove::<StoredItem>()
-                    .remove::<ChildOf>()
-                    .enable_physics();
-
-                if let Ok(transform) = global_transforms.get(item_entity) {
-                    entity_commands.insert(Transform::from(*transform));
-                }
-
-                container_items.items_to_container.remove(&item_entity);
-            }
-            return MoveItemResult { success: true };
-        };
-
-        let Ok(mut container) = containers.get_mut(container_entity) else {
-            warn!(task = ?data, "Failed to move item because target is not a container");
-            return MoveItemResult { success: false };
-        };
-
-        let position = data
-            .position
-            .unwrap_or_else(|| container.find_space(&only_items, item).unwrap_or_default());
-        if !container.can_fit(&only_items, item, position) {
-            warn!(task = ?data, "Failed to move item because it does not fit in the container");
-            return MoveItemResult { success: false };
-        }
-
-        container.insert_item_unchecked(data.item, position);
-        if let Some(stored) = stored.as_mut() {
-            *stored.container = container_entity;
-            *stored.slot = position;
-            *stored.visible = container.items_visible;
-        } else {
-            commands.entity(data.item).insert(StoredItem {
-                container: container_entity.into(),
-                slot: position.into(),
-                visible: container.items_visible.into(),
-            });
-        }
-
-        container_items
-            .items_to_container
-            .insert(item_entity, container_entity);
-        container_items
-            .containers_to_items
-            .entry(container_entity)
-            .or_default()
-            .insert(item_entity);
-
-        // TODO: Do all containers nest their items? Probably...
-        commands
-            .entity(container.attach_to.unwrap_or(container_entity))
-            .add_child(data.item);
-        // Freeze the item as a child
-        commands
-            .entity(item_entity)
-            .insert(Transform::default())
-            .disable_physics();
-
-        MoveItemResult { success: true }
+            MoveItemResult { success }
+        });
     });
 }
 
-fn cleanup_deleted_entities(
-    mut deleted_items: RemovedComponents<StoredItem>,
-    mut deleted_containers: RemovedComponents<Container>,
-    mut container_items: ResMut<ContainerItems>,
-    mut containers: Query<&mut Container>,
-) {
-    // Clean when item was deleted
-    for item_entity in deleted_items.read() {
-        let Some(container_entity) = container_items.items_to_container.remove(&item_entity) else {
-            continue;
-        };
-
-        let Ok(mut container) = containers.get_mut(container_entity) else {
-            continue;
-        };
-        container.remove_item(item_entity);
-        if let Some(items) = container_items
-            .containers_to_items
-            .get_mut(&container_entity)
+fn move_item(
+    world: &mut World,
+    transforms: &mut SystemState<TransformHelper>,
+    data: &MoveItem,
+) -> bool {
+    let Some(item) = world.get::<Item>(data.item) else {
+        return false;
+    };
+    let size = item.size;
+    let source = world
+        .get::<StoredItem>(data.item)
+        .map(|stored| (*stored.container, *stored.slot));
+    if let Some((container, slot)) = source {
+        if !world
+            .get::<Container>(container)
+            .is_some_and(|c| c.items.get(&slot) == Some(&data.item))
         {
-            items.remove(&item_entity);
+            return false;
         }
     }
 
-    // Clean when container was deleted
-    for container_entity in deleted_containers.read() {
-        container_items
-            .containers_to_items
-            .remove(&container_entity);
-        // TODO: Do we need to do anything to the items? I assume the container was removed using `despawn_recursive`
+    let Some(destination) = data.container else {
+        if source.is_some() {
+            let transform = drop_transform(world, transforms, data.item);
+            drop_item(world, data.item, transform);
+        }
+        return true;
+    };
+
+    // Resolve everything that can fail before removing the item from its old slot.
+    let Some(container) = world.get::<Container>(destination) else {
+        return false;
+    };
+    let parent = container.attach_to.unwrap_or(destination);
+    let visible = container.items_visible;
+    if world.get_entity(parent).is_err()
+        || chain_contains_item(world, destination, data.item, |world, entity| {
+            world.get::<StoredItem>(entity).map(StoredItem::container)
+        })
+        || chain_contains_item(world, destination, data.item, |world, entity| {
+            world.get::<ChildOf>(entity).map(ChildOf::parent)
+        })
+        || (parent != destination
+            && chain_contains_item(world, parent, data.item, |world, entity| {
+                world.get::<ChildOf>(entity).map(ChildOf::parent)
+            }))
+    {
+        return false;
     }
+    if !source.is_some_and(|(old, _)| old == destination)
+        && container.items.values().any(|&entity| entity == data.item)
+    {
+        return false;
+    }
+    let position = match data.position {
+        Some(position) if container.can_fit(world, data.item, size, position) => position,
+        Some(_) => return false,
+        None => match container.find_space(world, data.item, size) {
+            Some(position) => position,
+            None => return false,
+        },
+    };
+
+    if let Some((old, slot)) = source {
+        world.get_mut::<Container>(old).unwrap().items.remove(&slot);
+    }
+    world
+        .get_mut::<Container>(destination)
+        .unwrap()
+        .items
+        .insert(position, data.item);
+    if let Some(mut stored) = world.get_mut::<StoredItem>(data.item) {
+        if *stored.container != destination {
+            *stored.container = destination;
+        }
+        if *stored.slot != position {
+            *stored.slot = position;
+        }
+        if *stored.visible != visible {
+            *stored.visible = visible;
+        }
+    } else {
+        world.entity_mut(data.item).insert(StoredItem {
+            container: destination.into(),
+            slot: position.into(),
+            visible: visible.into(),
+        });
+    }
+    world
+        .entity_mut(data.item)
+        .insert((ChildOf(parent), Transform::default()));
+    set_item_physics(world, data.item, false);
+    true
+}
+
+// Check both inventory ownership and attachment ancestry (attach_to can differ from the
+// container). Also reject a malformed, already-cyclic chain instead of looping forever.
+fn chain_contains_item(
+    world: &World,
+    mut entity: Entity,
+    item: Entity,
+    next: impl Fn(&World, Entity) -> Option<Entity>,
+) -> bool {
+    let mut seen = HashSet::new();
+    loop {
+        if entity == item {
+            return true;
+        }
+        let Some(parent) = next(world, entity) else {
+            return false;
+        };
+        if !seen.insert(entity) {
+            return true;
+        }
+        entity = parent;
+    }
+}
+
+fn set_item_physics(world: &mut World, entity: Entity, enabled: bool) {
+    SetPhysicsCommand {
+        entity,
+        enabled,
+        disable_colliders: true,
+        new_group: None,
+    }
+    .apply(world);
+}
+
+fn drop_transform(
+    world: &World,
+    transforms: &mut SystemState<TransformHelper>,
+    item: Entity,
+) -> Option<Transform> {
+    // The last propagation may predate an earlier transfer in this batch.
+    transforms
+        .get(world)
+        .ok()
+        .and_then(|helper| helper.compute_global_transform(item).ok())
+        .or_else(|| world.get::<GlobalTransform>(item).copied())
+        .map(Transform::from)
+}
+
+fn drop_item(world: &mut World, item: Entity, transform: Option<Transform>) {
+    // Removing StoredItem also removes the occupied slot via its removal hook.
+    let mut entity = world.entity_mut(item);
+    entity.remove::<(StoredItem, ChildOf)>();
+    if let Some(transform) = transform {
+        entity.insert(transform);
+    }
+    set_item_physics(world, item, true);
+}
+
+pub(super) fn remove_stored_item(mut world: DeferredWorld, context: HookContext) {
+    let Some(stored) = world.get::<StoredItem>(context.entity) else {
+        return;
+    };
+    let (container, slot) = (*stored.container, *stored.slot);
+    if let Some(mut container) = world.get_mut::<Container>(container) {
+        if container.items.get(&slot) == Some(&context.entity) {
+            container.items.remove(&slot);
+        }
+    }
+}
+
+// A container can also be removed without despawning its contents, e.g. if its items
+// are attached to another entity. Release any survivors through the usual drop path.
+fn remove_container(mut world: DeferredWorld, context: HookContext) {
+    let Some(container) = world.get::<Container>(context.entity) else {
+        return;
+    };
+    if container.items.is_empty() {
+        return;
+    }
+    let items: Vec<_> = container.items.values().copied().collect();
+    let container = context.entity;
+    world.commands().queue(move |world: &mut World| {
+        if world.get::<Container>(container).is_some() {
+            return;
+        }
+        let mut transforms = SystemState::<TransformHelper>::new(world);
+        for item in items {
+            if world
+                .get::<StoredItem>(item)
+                .is_some_and(|stored| stored.container() == container)
+            {
+                let transform = drop_transform(world, &mut transforms, item);
+                drop_item(world, item, transform);
+            }
+        }
+    });
 }
 
 /// Influences the network visibility of items that are stored in a container.
@@ -332,7 +398,10 @@ fn item_in_container_visibility(
             continue;
         };
 
-        let (container_entity, display) = containers.get(*item.container).unwrap();
+        let Ok((container_entity, display)) = containers.get(*item.container) else {
+            visibility.remove_observers();
+            continue;
+        };
 
         if display.is_none() {
             // Remove all observers by default for non-displaying containers

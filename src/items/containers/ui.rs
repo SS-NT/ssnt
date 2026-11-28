@@ -10,7 +10,7 @@ use networking::{
     Networked,
 };
 use serde::{Deserialize, Serialize};
-use utils::task::Tasks;
+use utils::task::{TaskId, Tasks};
 
 use crate::{
     body::ClientFreeHand,
@@ -88,13 +88,12 @@ const SLOT_SIZE: egui::Vec2 = egui::vec2(36.0, 36.0);
 fn container_ui(
     mut contexts: EguiContexts,
     uis: Query<(Entity, &NetworkIdentity, &ContainerUiClient)>,
-    mut items: Query<(Entity, &NetworkIdentity, &Item, &mut StoredItemClient)>,
-    containers: Query<(&Container, &Children)>,
+    items: Query<(Entity, &NetworkIdentity, &Item, &StoredItemClient)>,
+    containers: Query<(&Container, Option<&Children>)>,
     identities: Res<NetworkIdentities>,
     mut dragged: ResMut<DraggedItem>,
     free_hand: ClientFreeHand,
     mut sender: MessageSender,
-    mut commands: Commands,
 ) {
     for (ui_entity, identity, container_ui) in uis.iter() {
         let Some(container_entity) = identities.get_entity(*container_ui.container) else {
@@ -104,10 +103,16 @@ fn container_ui(
             continue;
         };
 
-        let stored: HashMap<_, _> = items
-            .iter_many(children)
-            .map(|(entity, _, item, stored)| (*stored.slot, (entity, item.name.clone(), item.size)))
-            .collect();
+        let stored: HashMap<_, _> = children
+            .map(|children| {
+                items
+                    .iter_many(children)
+                    .map(|(entity, _, item, stored)| {
+                        (*stored.slot, (entity, item.name.clone(), item.size))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut keep_open = true;
         egui::Window::new("Container")
@@ -170,12 +175,12 @@ fn container_ui(
 
                 // Draw dragged item preview in container
                 if let Some((entity, position, size)) = drop_item {
-                    let x_slots_to_draw = size.x.min(container.size.x - position.x);
-                    let y_slots_to_draw = size.y.min(container.size.y - position.y);
+                    // An invalid drop over a container must not fall through to a world drop.
+                    dragged.info.as_mut().unwrap().over_anything = true;
+                    let x_slots_to_draw = size.x.min(container.size.x.saturating_sub(position.x));
+                    let y_slots_to_draw = size.y.min(container.size.y.saturating_sub(position.y));
                     let out_of_bounds = x_slots_to_draw != size.x || y_slots_to_draw != size.y;
                     if x_slots_to_draw != 0 && y_slots_to_draw != 0 {
-                        dragged.info.as_mut().unwrap().over_anything = true;
-
                         let item_rect = egui::Rect::from_min_size(
                             egui::pos2(
                                 position.x as f32 * SLOT_SIZE.x,
@@ -205,15 +210,11 @@ fn container_ui(
                         && entity != container_entity
                         && ui.input(|i| i.pointer.any_released())
                     {
-                        if let Ok((item_entity, &identity, _, mut item)) = items.get_mut(entity) {
+                        if let Ok((_, &identity, _, _)) = items.get(entity) {
                             commit_item_move(
                                 &mut dragged,
                                 &mut sender,
-                                &mut commands,
-                                item_entity,
                                 identity,
-                                &mut item,
-                                container_entity,
                                 *container_ui.container,
                                 position,
                             );
@@ -241,18 +242,12 @@ fn container_ui(
 
                     // A plain click takes the item into a free hand.
                     if response.clicked() {
-                        if let Some((hand_entity, hand_identity)) = free_hand.get_active_empty() {
-                            if let Ok((item_entity, &item_identity, _, mut stored)) =
-                                items.get_mut(*item_entity)
-                            {
+                        if let Some((_, hand_identity)) = free_hand.get_active_empty() {
+                            if let Ok((_, &item_identity, _, _)) = items.get(*item_entity) {
                                 commit_item_move(
                                     &mut dragged,
                                     &mut sender,
-                                    &mut commands,
-                                    item_entity,
                                     item_identity,
-                                    &mut stored,
-                                    hand_entity,
                                     hand_identity,
                                     UVec2::ZERO,
                                 );
@@ -384,7 +379,7 @@ pub(crate) fn item_drop_zone(
         .ctx()
         .pointer_interact_pos()
         .is_some_and(|p| rect.contains(p));
-    if !hovered {
+    if !hovered || info.just_dropped {
         return false;
     }
     info.over_anything = true;
@@ -403,30 +398,22 @@ pub(crate) fn item_drop_zone(
     can_accept && ui.input(|i| i.pointer.any_released())
 }
 
-/// Requests an item move from the server and predicts it locally, marking the drag dropped.
-#[allow(clippy::too_many_arguments)]
+/// Request a move without changing replicated ownership before the server accepts it.
 pub(crate) fn commit_item_move(
     dragged: &mut DraggedItem,
     sender: &mut MessageSender,
-    commands: &mut Commands,
-    item_entity: Entity,
     item_identity: NetworkIdentity,
-    stored: &mut StoredItemClient,
-    container_entity: Entity,
     container_identity: NetworkIdentity,
     slot: UVec2,
 ) {
+    if dragged.info.as_ref().is_some_and(|info| info.just_dropped) {
+        return;
+    }
     sender.send_to_server(&MoveItemMessage {
         item: item_identity,
         to_container: Some(container_identity),
         to_slot: slot,
     });
-    // Predict the move; the server confirms or rolls back.
-    // TODO: actually do rollback on fail
-    stored.predict_move(container_identity, slot);
-    commands
-        .entity(item_entity)
-        .insert(ChildOf(container_entity));
     if let Some(info) = dragged.info.as_mut() {
         info.just_dropped = true;
     }
@@ -449,14 +436,18 @@ fn handle_move_message(
         let Some(item_entity) = identities.get_entity(message.item) else {
             continue;
         };
-        let container_entity = message.to_container.and_then(|i| identities.get_entity(i));
+        let container_entity = match message.to_container {
+            Some(identity) => match identities.get_entity(identity) {
+                Some(entity) => Some(entity),
+                None => continue,
+            },
+            None => None,
+        };
         item_moves.create_ignore(MoveItem {
             item: item_entity,
             container: container_entity,
             position: Some(message.to_slot),
-        })
-
-        // TODO: Support rollback
+        });
     }
 }
 #[derive(Component, Reflect, Default)]
@@ -515,12 +506,15 @@ fn view_interaction(
 #[component(storage = "SparseSet")]
 struct InsertItemInteraction {
     item: Entity,
+    #[reflect(ignore)]
+    move_task: Option<TaskId<MoveItem>>,
 }
 
 impl FromWorld for InsertItemInteraction {
     fn from_world(_: &mut World) -> Self {
         Self {
             item: Entity::PLACEHOLDER,
+            move_task: None,
         }
     }
 }
@@ -545,7 +539,10 @@ fn prepare_insert_interaction(
 
         event.add_interaction(InteractionOption {
             text: "Insert".into(),
-            interaction: Box::new(InsertItemInteraction { item }),
+            interaction: Box::new(InsertItemInteraction {
+                item,
+                move_task: None,
+            }),
             specificity: InteractionSpecificity::Common,
         });
     }
@@ -556,17 +553,27 @@ fn insert_interaction(
     containers: Query<Entity, With<Container>>,
     mut move_tasks: ResMut<Tasks<MoveItem>>,
 ) {
-    for (_, interaction, mut active) in query.iter_mut() {
+    for (_, mut interaction, mut active) in query.iter_mut() {
+        if let Some(task) = interaction.move_task {
+            if let Some(result) = move_tasks.result(task) {
+                active.status = if result.was_success() {
+                    InteractionStatus::Completed
+                } else {
+                    InteractionStatus::Canceled
+                };
+            }
+            continue;
+        }
+
         let Ok(container) = containers.get(active.target) else {
             active.status = InteractionStatus::Canceled;
             continue;
         };
 
-        move_tasks.create_ignore(MoveItem {
+        interaction.move_task = Some(move_tasks.create(MoveItem {
             item: interaction.item,
             container: Some(container),
             position: None,
-        });
-        active.status = InteractionStatus::Completed;
+        }));
     }
 }

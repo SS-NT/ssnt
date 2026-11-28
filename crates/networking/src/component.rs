@@ -245,16 +245,17 @@ fn send_networked_component_removed<
     C: NetworkedFromServer,
 >(
     mut removed_from: RemovedComponents<S>,
-    entities: Query<()>,
+    entities: Query<(), Without<S>>,
     identities: Res<NetworkIdentities>,
     visibilities: Res<NetworkVisibilities>,
     registry: Res<NetworkedComponentRegistry>,
     mut sender: MessageSender,
 ) {
     for entity in removed_from.read() {
-        // Skip if entire entity was deleted -> networked separately
+        // Despawns are networked separately. If the component was reinserted in the
+        // same tick, its current value is sent by the normal component sync.
         if !entities.contains(entity) {
-            return;
+            continue;
         }
 
         let Some(identity) = identities.get_identity(entity) else {

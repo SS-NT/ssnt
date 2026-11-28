@@ -48,6 +48,7 @@ impl Default for Item {
 
 #[derive(Component, TypePath, Networked)]
 #[networked(client = "StoredItemClient")]
+#[component(on_remove = containers::remove_stored_item)]
 pub struct StoredItem {
     #[networked(
         with = "Self::network_container(Res<'static, NetworkIdentities>) -> NetworkIdentity"
@@ -75,14 +76,6 @@ pub struct StoredItemClient {
     container: ServerVar<NetworkIdentity>,
     slot: ServerVar<UVec2>,
     visible: ServerVar<bool>,
-}
-
-impl StoredItemClient {
-    /// Optimistically update where this item is stored, before the server confirms.
-    pub(crate) fn predict_move(&mut self, container: NetworkIdentity, slot: UVec2) {
-        self.container.set(container);
-        self.slot.set(slot);
-    }
 }
 
 /// Stores strong references to all item assets.

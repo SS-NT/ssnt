@@ -902,11 +902,10 @@ fn hand_ui(
     mut contexts: EguiContexts,
     mut bodies: Query<(&Body, &mut HandsClient), With<ClientControlled>>,
     hands: Query<(Entity, &NetworkIdentity, &Hand, Option<&Children>)>,
-    mut items: Query<(Entity, &Item, &NetworkIdentity, &mut StoredItemClient)>,
+    items: Query<(Entity, &Item, &NetworkIdentity, &StoredItemClient)>,
     mut ordered_hands: Local<Vec<(Entity, u32)>>,
     mut dragged: ResMut<DraggedItem>,
     mut sender: MessageSender,
-    mut commands: Commands,
 ) {
     let Ok((body, hand_data)) = bodies.single_mut() else {
         return;
@@ -974,17 +973,11 @@ fn hand_ui(
                     });
                     if item_drop_zone(ui, response.rect, &mut dragged, !occupied_by_other) {
                         let dragged_entity = dragged.info.as_ref().unwrap().entity;
-                        if let Ok((item_entity, _, &item_identity, mut stored)) =
-                            items.get_mut(dragged_entity)
-                        {
+                        if let Ok((_, _, &item_identity, _)) = items.get(dragged_entity) {
                             commit_item_move(
                                 &mut dragged,
                                 &mut sender,
-                                &mut commands,
-                                item_entity,
                                 item_identity,
-                                &mut stored,
-                                hand_entity,
                                 identity,
                                 UVec2::ZERO,
                             );
